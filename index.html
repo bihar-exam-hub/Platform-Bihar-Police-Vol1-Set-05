@@ -290,8 +290,8 @@
 
           <!-- 3 Dynamic Info Pills -->
           <div class="flex items-center justify-center flex-wrap gap-2 pt-1.5">
-            <span id="pillTotalQ" class="surface-elevated px-3 py-1 rounded-full text-xs sm:text-sm font-bold">📝 25 प्रश्न</span>
-            <span id="pillMaxMarks" class="surface-elevated px-3 py-1 rounded-full text-xs sm:text-sm font-bold gold-text">🏆 25 अंक</span>
+            <span id="pillTotalQ" class="surface-elevated px-3 py-1 rounded-full text-xs sm:text-sm font-bold">📝 100 प्रश्न</span>
+            <span id="pillMaxMarks" class="surface-elevated px-3 py-1 rounded-full text-xs sm:text-sm font-bold gold-text">🏆 100 अंक</span>
             <span id="pillNegative" class="surface-elevated px-3 py-1 rounded-full text-xs sm:text-sm font-bold parrot-text">✓ 0 नेगेटिव</span>
           </div>
         </div>
@@ -536,7 +536,7 @@
             <div class="surface-elevated px-3.5 py-2 rounded-xl text-center border"
                  style="border-color: var(--gold-border);">
               <div class="text-[11px] font-bold" style="color: var(--text-muted);">कुल अंक</div>
-              <div id="resMaxMarksVal" class="text-xl font-extrabold gold-text">25</div>
+              <div id="resMaxMarksVal" class="text-xl font-extrabold gold-text">100</div>
             </div>
           </div>
         </div>
@@ -718,7 +718,7 @@
     ];
 
     /* ============================================================
-       3. QUESTIONS ARRAY — BATCH 1 (QUESTIONS 1 TO 25)
+       3. QUESTIONS ARRAY — COMPLETE SET (QUESTIONS 1 TO 100)
        ============================================================ */
     const QUESTIONS = [
       /* ---------------- Q1 ---------------- */
@@ -3656,3 +3656,1659 @@
     /* ============================================================
        4. APP STATE & LOCALSTORAGE KEYS
        ============================================================ */
+    const STORAGE_KEYS = {
+      THEME: "beh_theme_mode",
+      FONT: "beh_font_scale",
+      DRAFT: `beh_draft_${CONFIG.TEST_SET_NAME}`,
+      FIRST_LOCK: `beh_first_attempt_${CONFIG.TEST_SET_NAME}`
+    };
+
+    const APP = {
+      studentName: "",
+      district: "",
+      oathChoice: null,
+      currentIdx: 0,
+      answers: {},
+      recallRevealed: {},
+      elapsedSeconds: 0,
+      timerInterval: null,
+      isTimerRunning: false,
+      lastResult: null,
+      rankRows: [],
+      fontScale: 1
+    };
+
+    /* ============================================================
+       5. STEADY 100% VOLUME SMART AUDIO ENGINE (SHARED CONTEXT)
+       ============================================================ */
+    const AudioEngine = (() => {
+      let sharedCtx = null;
+      let clickMasterGain = null;
+      let clickCompressor = null;
+      let deterministicNoiseBuf = null;
+      let radhaAudioEl = null;
+      let radhaTimers = [];
+      let fallbackSynth = null;
+
+      function getSharedAudioCtx() {
+        if (sharedCtx) return sharedCtx;
+        try {
+          if (typeof Tone !== "undefined" && Tone.getContext) {
+            sharedCtx = Tone.getContext().rawContext;
+          }
+        } catch (_) {}
+        if (!sharedCtx) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtx) sharedCtx = new AudioCtx();
+        }
+        if (sharedCtx && !clickMasterGain) {
+          clickCompressor = sharedCtx.createDynamicsCompressor();
+          clickCompressor.threshold.value = -6;
+          clickCompressor.knee.value = 12;
+          clickCompressor.ratio.value = 4;
+          clickCompressor.attack.value = 0.002;
+          clickCompressor.release.value = 0.05;
+
+          clickMasterGain = sharedCtx.createGain();
+          clickMasterGain.gain.value = 1.0;
+
+          clickMasterGain.connect(clickCompressor);
+          clickCompressor.connect(sharedCtx.destination);
+          buildDeterministicNoiseBuffer(sharedCtx);
+        }
+        return sharedCtx;
+      }
+
+      // Deterministic peak-normalized noise buffer so click loudness never drops
+      function buildDeterministicNoiseBuffer(ctx) {
+        const len = Math.max(1, Math.floor(ctx.sampleRate * 0.022));
+        const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        let seed = 133742;
+        let maxAbs = 0;
+        for (let i = 0; i < len; i++) {
+          seed = (seed * 1664525 + 1013904223) % 4294967296;
+          const rnd = (seed / 2147483648) - 1;
+          const env = Math.exp(-i / (len * 0.36));
+          data[i] = rnd * env;
+          if (Math.abs(data[i]) > maxAbs) maxAbs = Math.abs(data[i]);
+        }
+        if (maxAbs > 0) {
+          for (let i = 0; i < len; i++) data[i] = (data[i] / maxAbs) * 0.98;
+        }
+        deterministicNoiseBuf = buf;
+      }
+
+      async function unlockAudio() {
+        const ctx = getSharedAudioCtx();
+        try {
+          if (typeof Tone !== "undefined" && Tone.context.state !== "running") {
+            await Tone.start();
+          }
+          if (typeof Tone !== "undefined" && Tone.Destination) {
+            Tone.Destination.volume.value = 0;
+          }
+        } catch (_) {}
+        if (ctx && ctx.state !== "running") {
+          try { await ctx.resume(); } catch (_) {}
+        }
+        return ctx;
+      }
+
+      // Touch #6 Sharp Switch Click (Steady 100% Volume, 4ms lookahead)
+      function scheduleTouch6(ctx, pitchMult) {
+        if (!ctx || !clickMasterGain || !deterministicNoiseBuf) return;
+        const startAt = ctx.currentTime + 0.004;
+
+        const noiseSrc = ctx.createBufferSource();
+        noiseSrc.buffer = deterministicNoiseBuf;
+
+        const bandpass = ctx.createBiquadFilter();
+        bandpass.type = "bandpass";
+        bandpass.frequency.setValueAtTime(2350 * pitchMult, startAt);
+        bandpass.Q.setValueAtTime(1.5, startAt);
+
+        const noiseGain = ctx.createGain();
+        noiseGain.gain.setValueAtTime(0.95, startAt);
+        noiseGain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.022);
+
+        noiseSrc.connect(bandpass);
+        bandpass.connect(noiseGain);
+        noiseGain.connect(clickMasterGain);
+        noiseSrc.start(startAt);
+        noiseSrc.stop(startAt + 0.024);
+
+        const osc = ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(950 * pitchMult, startAt);
+        osc.frequency.exponentialRampToValueAtTime(280 * pitchMult, startAt + 0.03);
+
+        const popGain = ctx.createGain();
+        popGain.gain.setValueAtTime(0.88, startAt);
+        popGain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.03);
+
+        osc.connect(popGain);
+        popGain.connect(clickMasterGain);
+        osc.start(startAt);
+        osc.stop(startAt + 0.033);
+      }
+
+      function playTouch6(pitchMult = 1.0) {
+        try {
+          const ctx = getSharedAudioCtx();
+          if (!ctx) return;
+          if (ctx.state !== "running") {
+            ctx.resume().then(() => scheduleTouch6(ctx, pitchMult)).catch(() => {});
+          } else {
+            scheduleTouch6(ctx, pitchMult);
+          }
+        } catch (_) {}
+      }
+
+      // Happy #1 (C5 -> E5 -> G5 -> [C6, E6], 100% Volume)
+      function playHappy1() {
+        try {
+          if (typeof Tone === "undefined") return;
+          unlockAudio().then(() => {
+            const synth = new Tone.PolySynth(Tone.Synth, {
+              oscillator: { type: "triangle" },
+              envelope: { attack: 0.008, decay: 0.16, sustain: 0.15, release: 0.45 }
+            }).toDestination();
+            synth.volume.value = 0;
+            const now = Tone.now() + 0.01;
+            synth.triggerAttackRelease("C5", "16n", now);
+            synth.triggerAttackRelease("E5", "16n", now + 0.08);
+            synth.triggerAttackRelease("G5", "16n", now + 0.16);
+            synth.triggerAttackRelease(["C6", "E6"], "4n", now + 0.25);
+            setTimeout(() => { try { synth.dispose(); } catch (_) {} }, 1400);
+          });
+        } catch (_) {}
+      }
+
+      // Wrong Answer Soft Descending Tone (E3 -> C3, 100% Volume)
+      function playWrongTone() {
+        try {
+          if (typeof Tone === "undefined") return;
+          unlockAudio().then(() => {
+            const synth = new Tone.Synth({
+              oscillator: { type: "sine" },
+              envelope: { attack: 0.01, decay: 0.2, sustain: 0.12, release: 0.3 }
+            }).toDestination();
+            synth.volume.value = 0;
+            const now = Tone.now() + 0.01;
+            synth.triggerAttackRelease("E3", "8n", now);
+            synth.triggerAttackRelease("C3", "4n", now + 0.17);
+            setTimeout(() => { try { synth.dispose(); } catch (_) {} }, 1000);
+          });
+        } catch (_) {}
+      }
+
+      // 4-Tier Result Melodies (100% Volume)
+      function playResultMelody(tier) {
+        try {
+          if (typeof Tone === "undefined") return;
+          unlockAudio().then(() => {
+            const synth = new Tone.PolySynth(Tone.Synth, {
+              oscillator: { type: "triangle" },
+              envelope: { attack: 0.015, decay: 0.2, sustain: 0.25, release: 0.6 }
+            }).toDestination();
+            synth.volume.value = 0;
+            const now = Tone.now() + 0.02;
+            if (tier === "rank1") {
+              synth.triggerAttackRelease("C5", "16n", now);
+              synth.triggerAttackRelease("E5", "16n", now + 0.1);
+              synth.triggerAttackRelease("G5", "16n", now + 0.2);
+              synth.triggerAttackRelease("C6", "8n", now + 0.3);
+              synth.triggerAttackRelease(["G5", "B5", "D6"], "8n", now + 0.46);
+              synth.triggerAttackRelease(["C6", "E6", "G6"], "2n", now + 0.64);
+            } else if (tier === "high") {
+              synth.triggerAttackRelease("C5", "8n", now);
+              synth.triggerAttackRelease("E5", "8n", now + 0.14);
+              synth.triggerAttackRelease("G5", "8n", now + 0.28);
+              synth.triggerAttackRelease(["C6", "E6"], "2n", now + 0.42);
+            } else if (tier === "mid") {
+              synth.triggerAttackRelease("G4", "8n", now);
+              synth.triggerAttackRelease("C5", "8n", now + 0.16);
+              synth.triggerAttackRelease("D5", "8n", now + 0.32);
+              synth.triggerAttackRelease("E5", "4n", now + 0.48);
+            } else {
+              synth.triggerAttackRelease("A4", "8n", now);
+              synth.triggerAttackRelease("G4", "8n", now + 0.18);
+              synth.triggerAttackRelease("A4", "8n", now + 0.36);
+              synth.triggerAttackRelease("C5", "4n", now + 0.54);
+            }
+            setTimeout(() => { try { synth.dispose(); } catch (_) {} }, 2500);
+          });
+        } catch (_) {}
+      }
+
+      function stopRadhaIntro() {
+        radhaTimers.forEach(t => { clearTimeout(t); clearInterval(t); });
+        radhaTimers = [];
+        const banner = document.getElementById("radhaBanner");
+        if (banner) banner.classList.add("hidden");
+        if (radhaAudioEl) {
+          try { radhaAudioEl.pause(); radhaAudioEl.currentTime = 0; } catch (_) {}
+          radhaAudioEl = null;
+        }
+        if (fallbackSynth) {
+          try { fallbackSynth.releaseAll(); fallbackSynth.dispose(); } catch (_) {}
+          fallbackSynth = null;
+        }
+      }
+
+      function playDevotionalFallback() {
+        try {
+          if (typeof Tone === "undefined") return;
+          unlockAudio().then(() => {
+            const synth = new Tone.PolySynth(Tone.Synth, {
+              oscillator: { type: "sine" },
+              envelope: { attack: 0.08, decay: 0.25, sustain: 0.35, release: 0.9 }
+            }).toDestination();
+            synth.volume.value = 0;
+            fallbackSynth = synth;
+            const now = Tone.now() + 0.02;
+            const notes = [
+              ["C5", 0.0, "4n"], ["D5", 0.5, "4n"], ["E5", 1.0, "4n"],
+              ["G5", 1.55, "2n"], ["A5", 2.35, "4n"], ["G5", 2.9, "4n"],
+              ["E5", 3.45, "4n"], ["D5", 4.0, "4n"], ["C5", 4.6, "2n"],
+              ["G4", 5.3, "2n"]
+            ];
+            notes.forEach(([n, offset, dur]) => synth.triggerAttackRelease(n, dur, now + offset));
+            const fadeStart = setTimeout(() => {
+              try { if (fallbackSynth) fallbackSynth.volume.rampTo(-40, 1.2); } catch (_) {}
+            }, 5300);
+            const stopEnd = setTimeout(stopRadhaIntro, 6500);
+            radhaTimers.push(fadeStart, stopEnd);
+          });
+        } catch (_) {
+          radhaTimers.push(setTimeout(stopRadhaIntro, 6500));
+        }
+      }
+
+      function playRadhaIntro() {
+        stopRadhaIntro();
+        unlockAudio();
+        const banner = document.getElementById("radhaBanner");
+        if (banner) banner.classList.remove("hidden");
+
+        try {
+          const audio = new Audio(CONFIG.RADHA_RINGTONE_URL);
+          audio.volume = 1.0;
+          radhaAudioEl = audio;
+          let fallbackTriggered = false;
+
+          const triggerFallback = () => {
+            if (fallbackTriggered) return;
+            fallbackTriggered = true;
+            radhaAudioEl = null;
+            playDevotionalFallback();
+          };
+
+          audio.addEventListener("error", triggerFallback, { once: true });
+          const playPromise = audio.play();
+          if (playPromise && typeof playPromise.then === "function") {
+            playPromise.then(() => {
+              const fadeTimer = setTimeout(() => {
+                const steps = 24;
+                const stepMs = 1200 / steps;
+                let step = 0;
+                const iv = setInterval(() => {
+                  step++;
+                  if (!radhaAudioEl) { clearInterval(iv); return; }
+                  radhaAudioEl.volume = Math.max(0, 1 - step / steps);
+                  if (step >= steps) { clearInterval(iv); stopRadhaIntro(); }
+                }, stepMs);
+                radhaTimers.push(iv);
+              }, 5300);
+              const hardStop = setTimeout(stopRadhaIntro, 6600);
+              radhaTimers.push(fadeTimer, hardStop);
+            }).catch(triggerFallback);
+          } else {
+            triggerFallback();
+          }
+        } catch (_) {
+          playDevotionalFallback();
+        }
+      }
+
+      // Passive global unlock so audio stays awake at steady 100%
+      ["pointerdown", "touchstart"].forEach(evt => {
+        window.addEventListener(evt, () => { unlockAudio(); }, { passive: true });
+      });
+
+      return { unlockAudio, playTouch6, playHappy1, playWrongTone, playResultMelody, playRadhaIntro, stopRadhaIntro };
+    })();
+
+    /* ============================================================
+       6. FULL-DISPLAY BOUNCING RIBBONS ANIMATION
+       ============================================================ */
+    const RibbonCelebration = (() => {
+      let animId = null;
+      let particles = [];
+      let endTime = 0;
+      const COLORS = ["#f5c451", "#a3e635", "#38bdf8", "#f472b6", "#c084fc", "#fb923c", "#22c55e", "#facc15", "#ef4444"];
+
+      function launch() {
+        const canvas = document.getElementById("ribbonCanvas");
+        if (!canvas) return;
+        const ctx = canvas.getContext("2d");
+        canvas.classList.remove("hidden");
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        canvas.width = w * dpr;
+        canvas.height = h * dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        particles = [];
+        const count = Math.min(85, Math.max(52, Math.floor(w / 7)));
+        for (let i = 0; i < count; i++) {
+          const isTopDrop = i % 3 !== 0;
+          particles.push({
+            x: Math.random() * w,
+            y: isTopDrop ? (-20 - Math.random() * h * 0.45) : (h * 0.15 + Math.random() * h * 0.4),
+            vx: (Math.random() - 0.5) * 4.5,
+            vy: isTopDrop ? (3 + Math.random() * 5) : (-4 - Math.random() * 5),
+            gravity: 0.24 + Math.random() * 0.14,
+            bounce: 0.58 + Math.random() * 0.22,
+            bounced: 0,
+            maxBounces: 2,
+            width: 8 + Math.random() * 9,
+            length: 22 + Math.random() * 24,
+            color: COLORS[i % COLORS.length],
+            angle: Math.random() * Math.PI * 2,
+            spin: (Math.random() - 0.5) * 0.16,
+            wavePhase: Math.random() * Math.PI * 2,
+            waveSpeed: 0.12 + Math.random() * 0.1
+          });
+        }
+
+        endTime = performance.now() + 2600;
+        if (animId) cancelAnimationFrame(animId);
+
+        function tick(now) {
+          ctx.clearRect(0, 0, w, h);
+          const remaining = Math.max(0, endTime - now);
+          const globalAlpha = remaining < 500 ? remaining / 500 : 1;
+
+          for (const p of particles) {
+            p.vy += p.gravity;
+            p.x += p.vx + Math.sin(p.wavePhase) * 1.4;
+            p.y += p.vy;
+            p.angle += p.spin;
+            p.wavePhase += p.waveSpeed;
+
+            if (p.y > h - 14 && p.vy > 0 && p.bounced < p.maxBounces) {
+              p.y = h - 14;
+              p.vy = -p.vy * p.bounce;
+              p.vx *= 0.9;
+              p.bounced++;
+            }
+            if (p.x < -30) p.x = w + 20;
+            if (p.x > w + 30) p.x = -20;
+
+            ctx.save();
+            ctx.globalAlpha = globalAlpha;
+            ctx.translate(p.x, p.y);
+            ctx.rotate(p.angle);
+            ctx.fillStyle = p.color;
+            ctx.beginPath();
+            const bend = Math.sin(p.wavePhase) * 5;
+            ctx.moveTo(-p.width / 2, -p.length / 2);
+            ctx.quadraticCurveTo(bend, 0, -p.width / 2, p.length / 2);
+            ctx.lineTo(p.width / 2, p.length / 2);
+            ctx.quadraticCurveTo(bend + p.width, 0, p.width / 2, -p.length / 2);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          }
+
+          if (now < endTime) animId = requestAnimationFrame(tick);
+          else { ctx.clearRect(0, 0, w, h); canvas.classList.add("hidden"); animId = null; }
+        }
+        animId = requestAnimationFrame(tick);
+      }
+
+      return { launch };
+    })();
+
+    /* ============================================================
+       7. UI HELPERS (TOAST, MODAL, THEME, FONT, SVG ZOOM, SCROLL)
+       ============================================================ */
+    let toastTimer = null;
+    function showToast(message, type = "info") {
+      const box = document.getElementById("toastBox");
+      const inner = document.getElementById("toastInner");
+      const styles = {
+        info: "background: rgba(20, 30, 51, 0.95); border-color: rgba(245, 196, 81, 0.5); color: #edf2f7;",
+        success: "background: rgba(20, 83, 45, 0.95); border-color: #4ade80; color: #f0fdf4;",
+        error: "background: rgba(127, 29, 29, 0.95); border-color: #fb7185; color: #fff1f2;"
+      };
+      inner.setAttribute("style", styles[type] || styles.info);
+      inner.textContent = message;
+      box.classList.remove("hidden");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => box.classList.add("hidden"), 2800);
+    }
+
+    function openCustomModal({ icon = "⚠️", title = "सूचना", message = "", buttons = [] }) {
+      const modal = document.getElementById("customModal");
+      document.getElementById("modalIcon").textContent = icon;
+      document.getElementById("modalTitle").textContent = title;
+      document.getElementById("modalMessage").textContent = message;
+      const actions = document.getElementById("modalActions");
+      actions.innerHTML = "";
+      buttons.forEach(btn => {
+        const el = document.createElement("button");
+        el.type = "button";
+        el.textContent = btn.label;
+        el.className = btn.primary
+          ? "px-4 py-2 rounded-xl text-sm font-extrabold text-slate-950 bg-amber-400 hover:bg-amber-300 active:scale-95 transition"
+          : "surface-elevated px-4 py-2 rounded-xl text-sm font-bold hover:opacity-85 active:scale-95 transition";
+        el.onclick = () => {
+          closeCustomModal();
+          if (typeof btn.onClick === "function") btn.onClick();
+        };
+        actions.appendChild(el);
+      });
+      modal.classList.remove("hidden");
+      modal.classList.add("flex");
+    }
+
+    function closeCustomModal() {
+      const modal = document.getElementById("customModal");
+      modal.classList.add("hidden");
+      modal.classList.remove("flex");
+    }
+
+    function wrapLargeSvgHtml(svgMarkup, captionText = "🖼️ अवधारणात्मक चित्र") {
+      if (!svgMarkup) return "";
+      return `
+        <div class="svg-figure-card space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-bold" style="color: var(--text-muted);">${captionText}</span>
+            <button type="button" onclick="openSvgZoomModal(this)"
+                    class="surface-card px-2.5 py-1 rounded-lg text-xs font-extrabold gold-text border hover:opacity-85 active:scale-95 transition"
+                    style="border-color: var(--gold-border);">
+              🔍 बड़ा देखें
+            </button>
+          </div>
+          <div class="svg-figure-inner cursor-zoom-in" onclick="openSvgZoomModal(this)">
+            ${svgMarkup}
+          </div>
+        </div>
+      `;
+    }
+
+    function openSvgZoomModal(triggerEl) {
+      const wrapper = triggerEl.closest(".svg-figure-card");
+      const inner = wrapper ? wrapper.querySelector(".svg-figure-inner") : null;
+      if (!inner) return;
+      const modal = document.getElementById("svgZoomModal");
+      document.getElementById("svgZoomBody").innerHTML = inner.innerHTML;
+      modal.classList.remove("hidden");
+      modal.classList.add("flex");
+    }
+
+    function closeSvgZoomModal() {
+      const modal = document.getElementById("svgZoomModal");
+      modal.classList.add("hidden");
+      modal.classList.remove("flex");
+    }
+
+    // Exact scroll directly to #questionCard start (top - 10px) after layout settles
+    function scrollToQuestionStart() {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const card = document.getElementById("questionCard");
+          if (!card) return;
+          const rect = card.getBoundingClientRect();
+          const targetY = Math.max(0, window.scrollY + rect.top - 10);
+          window.scrollTo({ top: targetY, behavior: "smooth" });
+        });
+      });
+    }
+
+    function applyTheme(mode) {
+      const isDark = mode !== "light";
+      document.documentElement.classList.toggle("dark", isDark);
+      document.querySelectorAll(".themeToggleBtn").forEach(btn => {
+        btn.textContent = isDark ? "☀️" : "🌙";
+      });
+      try { localStorage.setItem(STORAGE_KEYS.THEME, isDark ? "dark" : "light"); } catch (_) {}
+    }
+
+    function toggleTheme() {
+      applyTheme(document.documentElement.classList.contains("dark") ? "light" : "dark");
+    }
+
+    function applyFontScale(scale) {
+      APP.fontScale = Math.min(1.36, Math.max(0.84, Number(scale) || 1));
+      document.documentElement.style.setProperty("--font-scale", APP.fontScale.toFixed(2));
+      try { localStorage.setItem(STORAGE_KEYS.FONT, APP.fontScale.toFixed(2)); } catch (_) {}
+    }
+
+    function adjustFontSize(delta) {
+      applyFontScale(APP.fontScale + delta);
+      showToast(`फ़ॉन्ट आकार: ${Math.round(APP.fontScale * 100)}%`, "info");
+    }
+
+    function showView(viewId) {
+      ["entryView", "quizView", "resultView", "standaloneRankView", "reviewView"].forEach(id => {
+        document.getElementById(id).classList.toggle("hidden", id !== viewId);
+      });
+      if (viewId !== "quizView") window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function formatTimeMMSS(totalSec) {
+      const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+      return `${String(Math.floor(s / 60)).padStart(2, "0")}m ${String(s % 60).padStart(2, "0")}s`;
+    }
+
+    function formatTimerClock(totalSec) {
+      const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+      return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+    }
+
+    function parseTimeToSeconds(val) {
+      if (typeof val === "number" && !Number.isNaN(val)) return val;
+      const str = String(val || "").trim();
+      if (!str) return 999999;
+      const mMatch = str.match(/(\d+)\s*m/i);
+      const sMatch = str.match(/(\d+)\s*s/i);
+      if (mMatch || sMatch) return (mMatch ? Number(mMatch[1]) * 60 : 0) + (sMatch ? Number(sMatch[1]) : 0);
+      const colonMatch = str.match(/^(\d+):(\d+)$/);
+      if (colonMatch) return Number(colonMatch[1]) * 60 + Number(colonMatch[2]);
+      const num = Number(str);
+      return Number.isFinite(num) ? num : 999999;
+    }
+
+    function formatNumberClean(num) {
+      const n = Number(num) || 0;
+      return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/\.?0+$/, "");
+    }
+
+    function escapeHtml(str) {
+      return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    /* ============================================================
+       8. DISTRICT SMART SEARCH (38 BIHAR DISTRICTS + CUSTOM)
+       ============================================================ */
+    function initDistrictSearch() {
+      const input = document.getElementById("districtInput");
+      const dropdown = document.getElementById("districtDropdown");
+      const clearBtn = document.getElementById("districtClearBtn");
+      const wrapper = document.getElementById("districtFieldWrapper");
+
+      function renderList(query = "") {
+        const q = query.trim().toLowerCase();
+        const matches = BIHAR_DISTRICTS.filter(d => !q || d.hi.toLowerCase().includes(q) || d.en.toLowerCase().includes(q));
+        dropdown.innerHTML = "";
+
+        if (matches.length === 0) {
+          const customDiv = document.createElement("button");
+          customDiv.type = "button";
+          customDiv.className = "w-full text-left px-3 py-2.5 rounded-lg text-sm font-semibold hover:bg-amber-500/15 transition";
+          customDiv.innerHTML = `📍 <span class="gold-text">"${escapeHtml(query.trim())}"</span> चुनें (अन्य जिला / राज्य)`;
+          customDiv.onclick = () => pickDistrict(query.trim());
+          dropdown.appendChild(customDiv);
+        } else {
+          matches.forEach(d => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "w-full text-left px-3 py-2 rounded-lg text-sm font-semibold flex items-center justify-between gap-2 hover:bg-amber-500/15 active:bg-amber-500/25 transition";
+            btn.innerHTML = `<span>${d.hi}</span><span class="text-xs opacity-60">${d.en.split(" ")[0]}</span>`;
+            btn.onclick = () => pickDistrict(d.hi);
+            dropdown.appendChild(btn);
+          });
+        }
+        dropdown.classList.remove("hidden");
+      }
+
+      function pickDistrict(val) {
+        input.value = val;
+        APP.district = val;
+        clearBtn.classList.toggle("hidden", !val);
+        dropdown.classList.add("hidden");
+      }
+
+      input.addEventListener("focus", () => renderList(input.value));
+      input.addEventListener("input", () => {
+        APP.district = input.value.trim();
+        clearBtn.classList.toggle("hidden", !input.value);
+        renderList(input.value);
+      });
+      document.addEventListener("click", (e) => {
+        if (!wrapper.contains(e.target)) dropdown.classList.add("hidden");
+      });
+    }
+
+    function clearDistrictInput() {
+      const input = document.getElementById("districtInput");
+      input.value = "";
+      APP.district = "";
+      document.getElementById("districtClearBtn").classList.add("hidden");
+      input.focus();
+    }
+
+    /* ============================================================
+       9. HONESTY OATH & AUTO-SAVE DRAFT
+       ============================================================ */
+    function selectOath(choice) {
+      APP.oathChoice = choice;
+      const yesBtn = document.getElementById("oathYesBtn");
+      const noBtn = document.getElementById("oathNoBtn");
+      const warn = document.getElementById("oathWarning");
+
+      if (choice === "yes") {
+        yesBtn.style.background = "rgba(34, 197, 94, 0.18)";
+        yesBtn.style.borderColor = "#22c55e";
+        yesBtn.style.color = "#4ade80";
+        noBtn.style.background = "";
+        noBtn.style.borderColor = "var(--border-soft)";
+        noBtn.style.color = "";
+        warn.classList.add("hidden");
+      } else {
+        noBtn.style.background = "rgba(244, 63, 94, 0.16)";
+        noBtn.style.borderColor = "#f43f5e";
+        noBtn.style.color = "#fb7185";
+        yesBtn.style.background = "";
+        yesBtn.style.borderColor = "var(--border-soft)";
+        yesBtn.style.color = "";
+        warn.classList.remove("hidden");
+      }
+    }
+
+    function saveDraftToStorage() {
+      try {
+        localStorage.setItem(STORAGE_KEYS.DRAFT, JSON.stringify({
+          studentName: APP.studentName,
+          district: APP.district,
+          currentIdx: APP.currentIdx,
+          answers: APP.answers,
+          elapsedSeconds: APP.elapsedSeconds,
+          updatedAt: Date.now()
+        }));
+      } catch (_) {}
+    }
+
+    function checkSavedDraft() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.DRAFT);
+        const banner = document.getElementById("draftBanner");
+        if (!raw) { banner.classList.add("hidden"); return; }
+        const draft = JSON.parse(raw);
+        if (!draft || !draft.studentName) { banner.classList.add("hidden"); return; }
+        const solvedCount = Object.keys(draft.answers || {}).length;
+        document.getElementById("draftInfoText").textContent =
+          `${draft.studentName} (${draft.district || "बिहार"}) • हल: ${solvedCount}/${QUESTIONS.length} • समय: ${formatTimeMMSS(draft.elapsedSeconds || 0)}`;
+        banner.classList.remove("hidden");
+      } catch (_) {}
+    }
+
+    function resumeSavedDraft() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.DRAFT);
+        if (!raw) return;
+        const draft = JSON.parse(raw);
+        APP.studentName = draft.studentName || "";
+        APP.district = draft.district || "";
+        APP.currentIdx = Math.min(QUESTIONS.length - 1, Math.max(0, Number(draft.currentIdx) || 0));
+        APP.answers = draft.answers || {};
+        APP.recallRevealed = {};
+        APP.elapsedSeconds = Number(draft.elapsedSeconds) || 0;
+        APP.oathChoice = "yes";
+        AudioEngine.unlockAudio();
+        enterQuizScreen(false);
+        showToast("अधूरा टेस्ट वहीं से शुरू किया गया!", "success");
+      } catch (_) {
+        showToast("ड्राफ्ट लोड नहीं हो सका।", "error");
+      }
+    }
+
+    function confirmDiscardDraft() {
+      openCustomModal({
+        icon: "🗑️",
+        title: "अधूरा ड्राफ्ट हटाएँ?",
+        message: "क्या आप इस सेट का सुरक्षित अधूरा ड्राफ्ट हटाना चाहते हैं?",
+        buttons: [
+          { label: "नहीं" },
+          {
+            label: "हाँ, हटाएँ",
+            primary: true,
+            onClick: () => {
+              try { localStorage.removeItem(STORAGE_KEYS.DRAFT); } catch (_) {}
+              checkSavedDraft();
+              showToast("ड्राफ्ट हटा दिया गया।", "info");
+            }
+          }
+        ]
+      });
+    }
+
+    /* ============================================================
+       10. QUIZ LIFECYCLE & AUTO-PAUSE TIMER
+       ============================================================ */
+    function handleStartTest() {
+      const name = document.getElementById("studentNameInput").value.trim();
+      const district = document.getElementById("districtInput").value.trim();
+      if (!name) { showToast("कृपया अपना पूरा नाम लिखें।", "error"); document.getElementById("studentNameInput").focus(); return; }
+      if (!district) { showToast("कृपया अपना जिला चुनें या लिखें।", "error"); document.getElementById("districtInput").focus(); return; }
+      if (APP.oathChoice !== "yes") {
+        if (APP.oathChoice === "no") document.getElementById("oathWarning").classList.remove("hidden");
+        showToast("टेस्ट शुरू करने के लिए ईमानदारी की शपथ पर 'हाँ' चुनें।", "error");
+        return;
+      }
+
+      APP.studentName = name;
+      APP.district = district;
+      APP.currentIdx = 0;
+      APP.answers = {};
+      APP.recallRevealed = {};
+      APP.elapsedSeconds = 0;
+
+      saveDraftToStorage();
+      enterQuizScreen(true);
+    }
+
+    function enterQuizScreen(playRadha) {
+      document.getElementById("quizHeaderUser").textContent = `${APP.studentName} (${APP.district})`;
+      populateJumpDropdown();
+      showView("quizView");
+      renderQuestion(APP.currentIdx, true);
+      if (playRadha) AudioEngine.playRadhaIntro();
+    }
+
+    function populateJumpDropdown() {
+      const sel = document.getElementById("jumpSelect");
+      sel.innerHTML = "";
+      QUESTIONS.forEach((q, idx) => {
+        const opt = document.createElement("option");
+        opt.value = idx;
+        opt.textContent = `प्रश्न ${idx + 1}${APP.answers[idx] !== undefined ? " ✓" : ""}`;
+        sel.appendChild(opt);
+      });
+      sel.value = APP.currentIdx;
+    }
+
+    function startTimer() {
+      if (APP.isTimerRunning) return;
+      APP.isTimerRunning = true;
+      updateTimerUI();
+      APP.timerInterval = setInterval(() => {
+        APP.elapsedSeconds++;
+        updateTimerUI();
+        if (APP.elapsedSeconds % 5 === 0) saveDraftToStorage();
+      }, 1000);
+    }
+
+    function pauseTimer() {
+      APP.isTimerRunning = false;
+      if (APP.timerInterval) { clearInterval(APP.timerInterval); APP.timerInterval = null; }
+      updateTimerUI();
+    }
+
+    function updateTimerUI() {
+      document.getElementById("timerDisplay").textContent = formatTimerClock(APP.elapsedSeconds);
+      document.getElementById("timerStateDot").className = APP.isTimerRunning
+        ? "w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
+        : "w-2 h-2 rounded-full bg-amber-400";
+    }
+
+    /* ============================================================
+       11. SMART QUESTION RENDERING (ALL LAYOUTS)
+       ============================================================ */
+    function buildQuestionBodyHtml(q, idx) {
+      let html = "";
+
+      if (q.passageHtml) {
+        html += `
+          <div class="surface-elevated rounded-xl border overflow-hidden" style="border-color: var(--gold-border);">
+            <button type="button" onclick="this.nextElementSibling.classList.toggle('hidden')"
+                    class="w-full px-3.5 py-2 text-left text-xs font-extrabold gold-text flex items-center justify-between">
+              <span>📄 गद्यांश पढ़ें (टैप करके खोलें / छिपाएँ)</span>
+              <span>▾</span>
+            </button>
+            <div class="px-3.5 pb-3 txt-explain">${q.passageHtml}</div>
+          </div>
+        `;
+      }
+
+      html += `<div class="txt-question font-bold"><span class="gold-text mr-1.5">Q${idx + 1}.</span>${q.questionHtml}</div>`;
+
+      // Assertion (A) & Reason (R) Colored Left-Border Boxes
+      if (q.assertionReason) {
+        const ar = q.assertionReason;
+        html += `
+          <div class="space-y-2.5 txt-table">
+            <div class="surface-elevated rounded-xl p-3.5 border-l-4" style="border-left-color: var(--gold-main);">
+              <span class="font-extrabold gold-text">${ar.assertionLabel || "अभिकथन (A)"}: </span>
+              <span class="font-medium">${ar.assertion}</span>
+            </div>
+            <div class="surface-elevated rounded-xl p-3.5 border-l-4" style="border-left-color: var(--hl-cyan);">
+              <span class="font-extrabold" style="color: var(--hl-cyan);">${ar.reasonLabel || "कारण (R)"}: </span>
+              <span class="font-medium">${ar.reason}</span>
+            </div>
+          </div>
+        `;
+      }
+
+      // Statements / Chronology Numbered List
+      if (q.statements && q.statements.length) {
+        html += `
+          <div class="space-y-2 txt-table">
+            ${q.statements.map(st => `
+              <div class="surface-elevated rounded-xl p-3 flex items-start gap-2.5 border" style="border-color: var(--border-soft);">
+                <span class="w-7 h-7 rounded-lg flex items-center justify-center text-xs font-extrabold shrink-0 gold-badge mt-0.5">${st.num}</span>
+                <span class="font-medium flex-1">${st.text}</span>
+              </div>
+            `).join("")}
+          </div>
+        `;
+      }
+
+      // 2-Line Centered Math/Chem/Series Box
+      if (q.equationLines && q.equationLines.length) {
+        html += `
+          <div class="eq-box txt-question font-bold">
+            ${q.equationLines.map(line => `<div>${line}</div>`).join("")}
+          </div>
+        `;
+      }
+
+      // 2-Column Match Table (44% Gold Left, 56% Blue Right)
+      if (q.matchTable) {
+        html += `
+          <div class="overflow-hidden rounded-xl border" style="border-color: var(--border-soft);">
+            <table class="w-full border-collapse txt-table">
+              <thead>
+                <tr>
+                  <th class="w-[44%] text-left px-3 py-2.5 font-extrabold text-sm sm:text-base border-b border-r"
+                      style="background: var(--gold-bg); color: var(--gold-main); border-color: var(--border-soft);">
+                    ${q.matchTable.leftHeader}
+                  </th>
+                  <th class="w-[56%] text-left px-3 py-2.5 font-extrabold text-sm sm:text-base border-b"
+                      style="background: rgba(56, 189, 248, 0.14); color: var(--hl-cyan); border-color: var(--border-soft);">
+                    ${q.matchTable.rightHeader}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                ${q.matchTable.rows.map((row, rIdx) => `
+                  <tr style="${rIdx % 2 === 1 ? 'background: var(--bg-elevated);' : ''}">
+                    <td class="px-3 py-2.5 font-semibold align-top border-r border-b" style="border-color: var(--border-soft);">${row.left}</td>
+                    <td class="px-3 py-2.5 font-medium align-top border-b" style="border-color: var(--border-soft);">${row.right}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        `;
+      }
+
+      if (q.followUpQuestion) {
+        html += `<div class="txt-table font-extrabold pt-0.5 gold-text">${q.followUpQuestion}</div>`;
+      }
+
+      if (q.questionSvg) {
+        html += `<div class="pt-1">${wrapLargeSvgHtml(q.questionSvg, "📐 प्रश्न चित्र (टैप कर ज़ूम करें)")}</div>`;
+      }
+
+      return html;
+    }
+
+    function renderQuestion(idx, shouldScroll = false) {
+      APP.currentIdx = idx;
+      const q = QUESTIONS[idx];
+      const total = QUESTIONS.length;
+      const solvedCount = Object.keys(APP.answers).length;
+      const isAnswered = APP.answers[idx] !== undefined;
+
+      document.getElementById("qCounterBadge").textContent = `प्रश्न ${idx + 1}`;
+      document.getElementById("solvedCounterBadge").textContent = `हल: ${solvedCount}`;
+      document.getElementById("quizProgressBar").style.width = `${((idx + 1) / total) * 100}%`;
+      populateJumpDropdown();
+
+      document.getElementById("qSubTopicBadge").textContent = q.subTopic;
+      const statusBadge = document.getElementById("qAnswerStatusBadge");
+      if (isAnswered) {
+        const isCorrect = APP.answers[idx] === q.correctIndex;
+        statusBadge.textContent = isCorrect ? "सही उत्तर ✓" : "गलत उत्तर ✗";
+        statusBadge.className = isCorrect
+          ? "px-3 py-1 rounded-full text-xs sm:text-sm font-extrabold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40"
+          : "px-3 py-1 rounded-full text-xs sm:text-sm font-extrabold bg-rose-500/20 text-rose-400 border border-rose-500/40";
+      } else {
+        statusBadge.className = "hidden";
+      }
+
+      document.getElementById("qContentArea").innerHTML = buildQuestionBodyHtml(q, idx);
+
+      // Render Options
+      const optionsArea = document.getElementById("qOptionsArea");
+      optionsArea.innerHTML = "";
+      q.options.forEach((opt, optIdx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.disabled = isAnswered;
+
+        let extraStyle = "background: var(--bg-elevated); border-color: var(--border-soft);";
+        let badgeStyle = "background: var(--bg-card); color: var(--gold-main); border: 1px solid var(--gold-border);";
+
+        if (isAnswered) {
+          if (optIdx === q.correctIndex) {
+            extraStyle = "background: rgba(34, 197, 94, 0.16); border-color: #22c55e;";
+            badgeStyle = "background: #22c55e; color: #052e16;";
+          } else if (optIdx === APP.answers[idx]) {
+            extraStyle = "background: rgba(244, 63, 94, 0.16); border-color: #f43f5e;";
+            badgeStyle = "background: #f43f5e; color: #ffffff;";
+          } else {
+            extraStyle = "background: var(--bg-elevated); border-color: var(--border-soft); opacity: 0.65;";
+          }
+        }
+
+        btn.className = "w-full text-left p-3 sm:p-3.5 rounded-xl border-2 flex items-start gap-3 transition active:scale-[0.99]";
+        btn.setAttribute("style", extraStyle);
+
+        const optContent = opt.pills
+          ? `<div class="flex flex-wrap gap-1.5 pt-0.5">${opt.pills.map(p =>
+              `<span class="px-2.5 py-0.5 rounded-lg text-sm font-bold border" style="background: var(--bg-card); border-color: var(--border-soft);">${p}</span>`
+            ).join("")}</div>`
+          : `<div class="txt-option font-semibold flex-1">${opt.html}</div>`;
+
+        btn.innerHTML = `
+          <span class="w-8 h-8 rounded-lg flex items-center justify-center text-sm font-extrabold shrink-0 mt-0.5" style="${badgeStyle}">
+            ${opt.key}
+          </span>
+          <div class="flex-1 min-w-0">${optContent}</div>
+        `;
+
+        if (!isAnswered) btn.onclick = () => handleSelectOption(optIdx);
+        optionsArea.appendChild(btn);
+      });
+
+      // Reset 'और जानें ▾' Drawer
+      document.getElementById("moreDrawerContent").classList.add("hidden");
+      document.getElementById("moreDrawerArrow").style.transform = "rotate(0deg)";
+
+      // Explanation Panel & Auto-Pause Timer
+      const expPanel = document.getElementById("explanationPanel");
+      if (isAnswered) {
+        expPanel.classList.remove("hidden");
+        document.getElementById("expDirectReason").innerHTML = q.directReasonHtml;
+        document.getElementById("expMemoryTrick").innerHTML = q.memoryTrickHtml;
+        document.getElementById("expExtraPoints").innerHTML = q.extraPointsHtml;
+        document.getElementById("expConceptualSvg").innerHTML = wrapLargeSvgHtml(q.conceptualSvg || "");
+        renderActiveRecallCards(idx);
+        pauseTimer();
+      } else {
+        expPanel.classList.add("hidden");
+        startTimer();
+      }
+
+      document.getElementById("prevBtn").disabled = idx === 0;
+      document.getElementById("nextBtnLabel").textContent = idx === total - 1 ? "परिणाम देखें / सबमिट" : "अगला प्रश्न";
+
+      if (shouldScroll) scrollToQuestionStart();
+    }
+
+    function handleSelectOption(optIdx) {
+      const idx = APP.currentIdx;
+      if (APP.answers[idx] !== undefined) return;
+      AudioEngine.stopRadhaIntro();
+      APP.answers[idx] = optIdx;
+      pauseTimer();
+      saveDraftToStorage();
+
+      if (optIdx === QUESTIONS[idx].correctIndex) {
+        AudioEngine.playHappy1();
+        RibbonCelebration.launch();
+      } else {
+        AudioEngine.playWrongTone();
+      }
+      renderQuestion(idx, false);
+    }
+
+    /* ============================================================
+       12. ACTIVE RECALL & 'और जानें ▾' DRAWER
+       ============================================================ */
+    function renderActiveRecallCards(qIdx) {
+      const q = QUESTIONS[qIdx];
+      if (!APP.recallRevealed[qIdx]) APP.recallRevealed[qIdx] = new Set();
+      const revealedSet = APP.recallRevealed[qIdx];
+      const container = document.getElementById("recallCardsContainer");
+      container.innerHTML = "";
+
+      q.activeRecall.forEach((item, cIdx) => {
+        const isRev = revealedSet.has(cIdx);
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = `recall-card ${isRev ? "revealed" : ""} surface-card text-left p-3 rounded-xl border transition active:scale-[0.98] space-y-1.5`;
+        card.setAttribute("style", isRev ? "border-color: var(--parrot);" : "border-color: var(--border-soft);");
+        card.innerHTML = `
+          <div class="text-xs font-bold leading-snug" style="color: var(--text-secondary);">❓ ${item.q}</div>
+          <div class="recall-answer-blur text-sm font-bold pt-0.5">${item.a}</div>
+          <div class="text-[11px] font-semibold opacity-70">${isRev ? "✓ याद जाँचा गया" : "👆 उत्तर देखने के लिए टैप करें"}</div>
+        `;
+        card.onclick = () => {
+          AudioEngine.playTouch6(1.0);
+          revealedSet.add(cIdx);
+          renderActiveRecallCards(qIdx);
+        };
+        container.appendChild(card);
+      });
+
+      document.getElementById("recallProgressBadge").textContent = `${revealedSet.size}/${q.activeRecall.length} जाँचा`;
+    }
+
+    function revealAllRecallCards() {
+      AudioEngine.playTouch6(1.0);
+      const qIdx = APP.currentIdx;
+      APP.recallRevealed[qIdx] = new Set(QUESTIONS[qIdx].activeRecall.map((_, i) => i));
+      renderActiveRecallCards(qIdx);
+    }
+
+    function toggleMoreDrawer() {
+      AudioEngine.playTouch6(1.0);
+      const content = document.getElementById("moreDrawerContent");
+      const arrow = document.getElementById("moreDrawerArrow");
+      const isHidden = content.classList.contains("hidden");
+      content.classList.toggle("hidden", !isHidden);
+      arrow.style.transform = isHidden ? "rotate(180deg)" : "rotate(0deg)";
+    }
+
+    /* ============================================================
+       13. NAVIGATION
+       ============================================================ */
+    function goPrevQuestion() {
+      if (APP.currentIdx <= 0) return;
+      AudioEngine.playTouch6(0.86);
+      renderQuestion(APP.currentIdx - 1, true);
+    }
+
+    function goNextOrFinish() {
+      AudioEngine.playTouch6(1.0);
+      if (APP.currentIdx < QUESTIONS.length - 1) {
+        renderQuestion(APP.currentIdx + 1, true);
+        return;
+      }
+
+      const unanswered = QUESTIONS.length - Object.keys(APP.answers).length;
+      if (unanswered > 0) {
+        openCustomModal({
+          icon: "📋",
+          title: "टेस्ट सबमिट करें?",
+          message: `आपके अभी ${unanswered} प्रश्न अनुत्तरित हैं। क्या आप टेस्ट सबमिट कर परिणाम देखना चाहते हैं?`,
+          buttons: [
+            { label: "रुकें" },
+            { label: "हाँ, सबमिट करें", primary: true, onClick: submitTest }
+          ]
+        });
+      } else {
+        submitTest();
+      }
+    }
+
+    function jumpToQuestion(targetIdx) {
+      if (Number.isNaN(targetIdx) || targetIdx < 0 || targetIdx >= QUESTIONS.length) return;
+      AudioEngine.playTouch6(1.0);
+      renderQuestion(targetIdx, true);
+    }
+
+    function confirmExitToHome() {
+      pauseTimer();
+      saveDraftToStorage();
+      openCustomModal({
+        icon: "🏠",
+        title: "होम स्क्रीन पर जाएँ?",
+        message: "आपका अधूरा टेस्ट ऑटो-सेव रहेगा ताकि आप बाद में वहीं से जारी रख सकें।",
+        buttons: [
+          { label: "टेस्ट जारी रखें", onClick: () => { if (APP.answers[APP.currentIdx] === undefined) startTimer(); } },
+          {
+            label: "होम जाएँ",
+            primary: true,
+            onClick: () => {
+              AudioEngine.stopRadhaIntro();
+              checkSavedDraft();
+              showView("entryView");
+            }
+          }
+        ]
+      });
+    }
+
+    /* ============================================================
+       14. SCOREBOARD, FIRST-ATTEMPT LOCK & GOOGLE SHEET SYNC
+       ============================================================ */
+    function submitTest() {
+      pauseTimer();
+      AudioEngine.stopRadhaIntro();
+
+      let correct = 0, wrong = 0, skipped = 0;
+      QUESTIONS.forEach((q, idx) => {
+        if (APP.answers[idx] === undefined) skipped++;
+        else if (APP.answers[idx] === q.correctIndex) correct++;
+        else wrong++;
+      });
+
+      const maxMarks = QUESTIONS.length * MARKS_PER_Q;
+      const negativeDeducted = Number((wrong * NEGATIVE_PER_WRONG).toFixed(2));
+      const obtainedMarks = Number((correct * MARKS_PER_Q - negativeDeducted).toFixed(2));
+      const attempted = correct + wrong;
+      const accuracy = attempted > 0 ? Math.round((correct / attempted) * 100) : 0;
+      const scorePct = maxMarks > 0 ? (obtainedMarks / maxMarks) * 100 : 0;
+      const timeFormatted = formatTimeMMSS(APP.elapsedSeconds);
+
+      APP.lastResult = {
+        memberName: APP.studentName,
+        remarks: APP.district,
+        testName: CONFIG.TEST_SET_NAME,
+        correct, wrong, skipped,
+        marksPerQuestion: MARKS_PER_Q,
+        negativePerWrong: NEGATIVE_PER_WRONG,
+        negativeDeducted, obtainedMarks, maxMarks,
+        accuracy, scorePct,
+        timeTaken: timeFormatted,
+        timeSec: APP.elapsedSeconds
+      };
+
+      try { localStorage.removeItem(STORAGE_KEYS.DRAFT); } catch (_) {}
+
+      renderScoreboard(APP.lastResult);
+      mountRankBoard("resultRankMount");
+      showView("resultView");
+      handleFirstAttemptSync(APP.lastResult);
+
+      fetchAndRenderRanks(false).then(() => {
+        if (isCurrentStudentRank1(APP.lastResult)) {
+          AudioEngine.playResultMelody("rank1");
+          RibbonCelebration.launch();
+        } else if (scorePct >= 75) AudioEngine.playResultMelody("high");
+        else if (scorePct >= 45) AudioEngine.playResultMelody("mid");
+        else AudioEngine.playResultMelody("low");
+      });
+    }
+
+    function renderScoreboard(res) {
+      document.getElementById("resStudentHeader").textContent = `${res.memberName} (${res.remarks})`;
+      document.getElementById("resSetSubtitle").textContent = CONFIG.SET_TITLE;
+      document.getElementById("resMaxMarksVal").textContent = formatNumberClean(res.maxMarks);
+
+      const obtainedBox = document.getElementById("resObtainedBox");
+      if (NEGATIVE_PER_WRONG > 0 || MARKS_PER_Q !== 1) {
+        obtainedBox.classList.remove("hidden");
+        document.getElementById("resObtainedVal").textContent = formatNumberClean(res.obtainedMarks);
+      } else {
+        obtainedBox.classList.add("hidden");
+      }
+
+      document.getElementById("statCorrect").textContent = res.correct;
+      document.getElementById("statWrong").textContent = res.wrong;
+      document.getElementById("statNegative").textContent = formatNumberClean(res.negativeDeducted);
+      document.getElementById("statSkipped").textContent = res.skipped;
+      document.getElementById("statAccuracy").textContent = `${res.accuracy}%`;
+      document.getElementById("statTime").textContent = res.timeTaken;
+    }
+
+    function normalizeIdentityKey(name, district) {
+      return `${String(name || "").trim().toLowerCase().replace(/\s+/g, " ")}||${String(district || "").trim().toLowerCase().replace(/\s+/g, " ")}`;
+    }
+
+    function getLockedFirstAttempt() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.FIRST_LOCK);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) { return null; }
+    }
+
+    function handleFirstAttemptSync(res) {
+      const noteEl = document.getElementById("syncStatusNote");
+      const currentKey = normalizeIdentityKey(res.memberName, res.remarks);
+      const locked = getLockedFirstAttempt();
+
+      if (locked && normalizeIdentityKey(locked.memberName, locked.remarks) === currentKey) {
+        noteEl.textContent = "🔒 आपका पहला प्रयास पहले से लॉक है (रैंक बोर्ड में पहला प्रयास ही स्थायी रहता है)।";
+        return;
+      }
+
+      const payload = {
+        memberName: res.memberName,
+        testName: CONFIG.TEST_SET_NAME,
+        correct: res.correct,
+        wrong: res.wrong,
+        marksPerQuestion: MARKS_PER_Q,
+        negativePerWrong: NEGATIVE_PER_WRONG,
+        maxMarks: res.maxMarks,
+        timeTaken: res.timeTaken,
+        remarks: res.remarks
+      };
+
+      try { localStorage.setItem(STORAGE_KEYS.FIRST_LOCK, JSON.stringify(payload)); } catch (_) {}
+
+      noteEl.textContent = "☁️ आपका स्कोर लाइव रैंक बोर्ड पर सुरक्षित किया जा रहा है...";
+      postScoreToSheet(payload).then(() => {
+        noteEl.textContent = "✅ पहला प्रयास सफलतापूर्वक लाइव रैंक बोर्ड में दर्ज हो गया।";
+        setTimeout(() => fetchAndRenderRanks(false), 1800);
+      });
+    }
+
+    async function postScoreToSheet(payload) {
+      try {
+        await fetch(CONFIG.SHEET_URL, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload)
+        });
+      } catch (_) {}
+    }
+
+    /* ============================================================
+       15. LIVE GOOGLE SHEET RANK BOARD
+       ============================================================ */
+    function mountRankBoard(targetId) {
+      const mount = document.getElementById(targetId);
+      const card = document.getElementById("rankBoardCard");
+      if (mount && card) mount.appendChild(card);
+    }
+
+    function openLiveRankView() {
+      mountRankBoard("standaloneRankMount");
+      showView("standaloneRankView");
+      fetchAndRenderRanks(true);
+    }
+
+    function extractRowsUniversal(json) {
+      if (!json) return [];
+      if (Array.isArray(json)) return parseArrayOr2D(json);
+      for (const k of ["rows", "data", "ranks", "rankList", "items", "list", "entries", "records"]) {
+        if (Array.isArray(json[k])) return parseArrayOr2D(json[k]);
+      }
+      for (const val of Object.values(json)) {
+        if (Array.isArray(val)) return parseArrayOr2D(val);
+      }
+      return [];
+    }
+
+    function parseArrayOr2D(arr) {
+      if (!arr.length) return [];
+      if (Array.isArray(arr[0])) {
+        const headers = arr[0].map(h => String(h || "").trim());
+        return arr.slice(1).map(row => {
+          const obj = {};
+          headers.forEach((h, i) => { obj[h] = row[i]; });
+          return obj;
+        });
+      }
+      return arr.filter(item => item && typeof item === "object");
+    }
+
+    function getFieldCI(obj, names) {
+      const keys = Object.keys(obj || {});
+      for (const target of names) {
+        const lower = target.toLowerCase();
+        const found = keys.find(k => k.toLowerCase() === lower);
+        if (found !== undefined && obj[found] !== undefined && obj[found] !== null && obj[found] !== "") return obj[found];
+      }
+      return "";
+    }
+
+    async function fetchAndRenderRanks(showStatusToast = false) {
+      const btn = document.getElementById("rankRefreshBtn");
+      if (btn) btn.disabled = true;
+
+      try {
+        const resp = await fetch(`${CONFIG.SHEET_URL}?action=rankJson&t=${Date.now()}`, { cache: "no-store" });
+        const rawJson = await resp.json();
+        const rawRows = extractRowsUniversal(rawJson);
+
+        const matching = rawRows.filter(row => {
+          const tName = String(getFieldCI(row, ["testName", "test_name", "setName", "test"])).trim();
+          return tName.toLowerCase() === CONFIG.TEST_SET_NAME.toLowerCase();
+        });
+
+        // Strict First-Attempt Lock: read oldest -> newest and keep first entry per (name + district)
+        const oldestFirst = matching.slice().reverse();
+        const dedupMap = new Map();
+
+        oldestFirst.forEach(row => {
+          const memberName = String(getFieldCI(row, ["memberName", "name", "studentName", "userName"])).trim();
+          if (!memberName) return;
+          const remarks = String(getFieldCI(row, ["remarks", "district", "city", "jila"])).trim() || "बिहार";
+          const key = normalizeIdentityKey(memberName, remarks);
+          if (dedupMap.has(key)) return;
+
+          const correct = Number(getFieldCI(row, ["correct", "right", "correctCount"])) || 0;
+          const wrong = Number(getFieldCI(row, ["wrong", "incorrect", "wrongCount"])) || 0;
+          const mpq = Number(getFieldCI(row, ["marksPerQuestion", "marks_per_q"])) || MARKS_PER_Q;
+          const negRaw = getFieldCI(row, ["negativePerWrong", "negative_per_wrong"]);
+          const effectiveNeg = negRaw !== "" && Number.isFinite(Number(negRaw)) ? Number(negRaw) : NEGATIVE_PER_WRONG;
+          const maxM = Number(getFieldCI(row, ["maxMarks", "totalMarks"])) || (QUESTIONS.length * mpq);
+          const totalQ = mpq > 0 ? Math.round(maxM / mpq) : QUESTIONS.length;
+          const skipped = Math.max(0, totalQ - correct - wrong);
+          const negDeduct = Number((wrong * effectiveNeg).toFixed(2));
+          const obtained = Number((correct * mpq - negDeduct).toFixed(2));
+          const attempted = correct + wrong;
+          const accuracy = attempted > 0 ? Math.round((correct / attempted) * 100) : 0;
+          const rawTime = getFieldCI(row, ["timeTaken", "time", "duration"]);
+          const timeSec = parseTimeToSeconds(rawTime);
+
+          dedupMap.set(key, {
+            memberName, remarks, correct, wrong, skipped,
+            negativeDeducted: negDeduct, obtainedMarks: obtained, maxMarks: maxM,
+            accuracy, timeSec, timeTaken: rawTime ? formatTimeMMSS(timeSec) : "00m 00s"
+          });
+        });
+
+        // Auto re-sync locked first attempt if not yet present in Sheet
+        const locked = getLockedFirstAttempt();
+        if (locked && locked.memberName) {
+          const lKey = normalizeIdentityKey(locked.memberName, locked.remarks);
+          if (!dedupMap.has(lKey)) {
+            postScoreToSheet(locked);
+            const c = Number(locked.correct) || 0;
+            const w = Number(locked.wrong) || 0;
+            const neg = Number((w * NEGATIVE_PER_WRONG).toFixed(2));
+            const obt = Number((c * MARKS_PER_Q - neg).toFixed(2));
+            const sk = Math.max(0, QUESTIONS.length - c - w);
+            const acc = (c + w) > 0 ? Math.round((c / (c + w)) * 100) : 0;
+            const ts = parseTimeToSeconds(locked.timeTaken);
+            dedupMap.set(lKey, {
+              memberName: locked.memberName, remarks: locked.remarks || "बिहार",
+              correct: c, wrong: w, skipped: sk, negativeDeducted: neg,
+              obtainedMarks: obt, maxMarks: locked.maxMarks || (QUESTIONS.length * MARKS_PER_Q),
+              accuracy: acc, timeSec: ts, timeTaken: formatTimeMMSS(ts)
+            });
+          }
+        }
+
+        const sorted = Array.from(dedupMap.values()).sort((a, b) => {
+          if (b.obtainedMarks !== a.obtainedMarks) return b.obtainedMarks - a.obtainedMarks;
+          return a.timeSec - b.timeSec;
+        });
+
+        APP.rankRows = sorted.map((item, idx) => ({ ...item, rank: idx + 1 }));
+        const countEl = document.getElementById("liveCountText");
+        if (countEl) countEl.textContent = `इस सेट में अब तक कुल ${APP.rankRows.length} अभ्यर्थी शामिल हो चुके हैं`;
+
+        renderRankBoardUI();
+        if (showStatusToast) showToast(`रैंक बोर्ड अपडेट हुआ (${APP.rankRows.length} अभ्यर्थी)`, "success");
+      } catch (_) {
+        const countEl = document.getElementById("liveCountText");
+        if (countEl) countEl.textContent = "लाइव रैंक बोर्ड उपलब्ध है (इंटरनेट जाँचें)";
+        renderRankBoardUI();
+        if (showStatusToast) showToast("रैंक लोड करने में समस्या आई। कृपया पुनः प्रयास करें।", "error");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function isCurrentStudentRank1(res) {
+      if (!APP.rankRows.length || !res) return false;
+      return normalizeIdentityKey(APP.rankRows[0].memberName, APP.rankRows[0].remarks) === normalizeIdentityKey(res.memberName, res.remarks);
+    }
+
+    function getEnglishInitial(name) {
+      const clean = String(name || "").trim();
+      if (!clean) return "B";
+      const ch = clean[0];
+      if (/[A-Za-z]/.test(ch)) return ch.toUpperCase();
+      const map = {
+        "अ":"A","आ":"A","इ":"I","ई":"I","उ":"U","ऊ":"U","ऋ":"R","ए":"E","ऐ":"A","ओ":"O","औ":"A",
+        "क":"K","ख":"K","ग":"G","घ":"G","च":"C","छ":"C","ज":"J","झ":"J","ट":"T","ठ":"T","ड":"D","ढ":"D",
+        "त":"T","थ":"T","द":"D","ध":"D","न":"N","प":"P","फ":"F","ब":"B","भ":"B","म":"M",
+        "य":"Y","र":"R","ल":"L","व":"V","श":"S","ष":"S","स":"S","ह":"H","क्ष":"K","त्र":"T","ज्ञ":"G"
+      };
+      return map[ch] || "B";
+    }
+
+    function renderRankBoardUI() {
+      document.getElementById("rankSetMeta").textContent = `${CONFIG.SET_TITLE} • कुल अभ्यर्थी: ${APP.rankRows.length}`;
+      const topperBox = document.getElementById("rankTopperContainer");
+
+      if (APP.rankRows.length > 0) {
+        const r1 = APP.rankRows[0];
+        const r2 = APP.rankRows[1] || null;
+        const isTimeTieWinner = r2 && r1.obtainedMarks === r2.obtainedMarks && r1.timeSec < r2.timeSec;
+        const topperHeading = isTimeTieWinner ? "रैंक #1 • कम समय में विजेता" : "रैंक #1 • आज के चैंपियन";
+        const avatarChar = getEnglishInitial(r1.memberName);
+        const todayStr = new Date().toLocaleDateString("hi-IN", { day: "numeric", month: "long", year: "numeric" });
+
+        topperBox.classList.remove("hidden");
+        topperBox.innerHTML = `
+          <div class="rounded-2xl p-4 sm:p-5 text-center border-2 shadow-lg space-y-3"
+               style="background: linear-gradient(160deg, var(--gold-bg) 0%, var(--bg-elevated) 100%); border-color: var(--gold-main);">
+            <div class="mx-auto w-16 h-16 rounded-full flex items-center justify-center text-2xl font-extrabold text-slate-950 shadow-lg ring-4 ring-amber-400/30"
+                 style="background: linear-gradient(135deg, #fde68a 0%, #f5c451 50%, #d99b26 100%);">
+              ${avatarChar}
+            </div>
+            <div class="inline-block px-3 py-1 rounded-full text-xs font-extrabold gold-badge">👑 ${topperHeading}</div>
+            <div>
+              <div class="text-xl sm:text-2xl font-extrabold">${escapeHtml(r1.memberName)}</div>
+              <div class="text-xs sm:text-sm font-bold parrot-text mt-0.5">📍 ${escapeHtml(r1.remarks)} • ${escapeHtml(CONFIG.SET_TITLE)}</div>
+            </div>
+            <div class="grid grid-cols-3 gap-2 pt-1">
+              <div class="rounded-xl p-2.5 border" style="background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.4);">
+                <div class="text-[11px] font-bold text-emerald-400">सही उत्तर</div>
+                <div class="text-base sm:text-lg font-extrabold text-emerald-400">${r1.correct} सही</div>
+              </div>
+              <div class="surface-card rounded-xl p-2.5">
+                <div class="text-[11px] font-bold" style="color: var(--text-muted);">सटीकता</div>
+                <div class="text-base sm:text-lg font-extrabold text-sky-400">${r1.accuracy}%</div>
+              </div>
+              <div class="surface-card rounded-xl p-2.5">
+                <div class="text-[11px] font-bold" style="color: var(--text-muted);">हल समय</div>
+                <div class="text-sm sm:text-base font-extrabold gold-text">${r1.timeTaken}</div>
+              </div>
+            </div>
+            <div class="flex items-center justify-center flex-wrap gap-x-3 gap-y-1 text-xs font-semibold px-2 py-2 rounded-xl surface-card">
+              <span>प्राप्त अंक: <strong class="parrot-text">${formatNumberClean(r1.obtainedMarks)}</strong></span>
+              <span>•</span>
+              <span>पूर्णांक: <strong class="gold-text">${formatNumberClean(r1.maxMarks)}</strong></span>
+              <span>•</span>
+              <span>गलत: <strong class="text-rose-400">${r1.wrong}</strong></span>
+              <span>•</span>
+              <span>नेगेटिव: <strong>${formatNumberClean(r1.negativeDeducted)}</strong></span>
+              <span>•</span>
+              <span>अनुत्तरित: <strong>${r1.skipped}</strong></span>
+            </div>
+            <div class="pt-1 space-y-0.5">
+              <div class="text-xs font-bold gold-text">🎉 शानदार प्रदर्शन के लिए हार्दिक बधाई!</div>
+              <div class="text-[11px] font-semibold" style="color: var(--text-muted);">✦ ${CONFIG.GROUP_BRAND_NAME} ✦ • ${todayStr}</div>
+            </div>
+          </div>
+        `;
+      } else {
+        topperBox.classList.add("hidden");
+        topperBox.innerHTML = "";
+      }
+
+      renderFilteredRankList();
+    }
+
+    function renderFilteredRankList() {
+      const container = document.getElementById("rankListContainer");
+      const query = (document.getElementById("rankSearchInput")?.value || "").trim().toLowerCase();
+      container.innerHTML = "";
+
+      if (APP.rankRows.length === 0) {
+        container.innerHTML = `<div class="surface-elevated rounded-xl p-6 text-center text-sm font-semibold" style="color: var(--text-muted);">अभी इस सेट में कोई रैंक दर्ज नहीं है। पहला टेस्ट देकर रैंक #1 बनें!</div>`;
+        return;
+      }
+
+      const listToShow = query
+        ? APP.rankRows.filter(r => r.memberName.toLowerCase().includes(query) || r.remarks.toLowerCase().includes(query))
+        : APP.rankRows.slice(1);
+
+      if (listToShow.length === 0) {
+        container.innerHTML = `<div class="surface-elevated rounded-xl p-4 text-center text-xs font-semibold" style="color: var(--text-muted);">${query ? `"${escapeHtml(query)}" से मिलता कोई अभ्यर्थी नहीं मिला।` : "अन्य रैंक की प्रतीक्षा है..."}</div>`;
+        return;
+      }
+
+      listToShow.forEach(item => {
+        let cardStyle = "background: var(--bg-elevated); border-color: var(--border-soft);";
+        let rankLabel = `<span class="w-8 h-8 rounded-lg flex items-center justify-center text-sm font-extrabold surface-card">${item.rank}</span>`;
+
+        if (item.rank === 1) {
+          cardStyle = "background: var(--gold-bg); border-color: var(--gold-main);";
+          rankLabel = `<span class="px-2.5 py-1 rounded-lg text-xs font-extrabold gold-badge">👑 #1</span>`;
+        } else if (item.rank === 2) {
+          cardStyle = "background: rgba(148, 163, 184, 0.14); border-color: rgba(203, 213, 225, 0.55);";
+          rankLabel = `<span class="px-2.5 py-1 rounded-lg text-xs font-extrabold bg-slate-300/20 text-slate-200 border border-slate-300/40">🥈 #2</span>`;
+        } else if (item.rank === 3) {
+          cardStyle = "background: rgba(217, 119, 6, 0.12); border-color: rgba(245, 158, 11, 0.45);";
+          rankLabel = `<span class="px-2.5 py-1 rounded-lg text-xs font-extrabold bg-amber-600/20 text-amber-300 border border-amber-500/40">🥉 #3</span>`;
+        }
+
+        const rowEl = document.createElement("div");
+        rowEl.className = "rounded-xl p-3 border space-y-1.5";
+        rowEl.setAttribute("style", cardStyle);
+        rowEl.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2.5 min-w-0">
+              ${rankLabel}
+              <div class="min-w-0">
+                <div class="text-sm sm:text-base font-extrabold truncate">${escapeHtml(item.memberName)} <span class="text-xs font-semibold opacity-75">(${escapeHtml(item.remarks)})</span></div>
+              </div>
+            </div>
+            <span class="shrink-0 px-2.5 py-1 rounded-full text-xs font-extrabold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">${item.correct} सही</span>
+          </div>
+          <div class="flex items-center flex-wrap gap-x-3 gap-y-1 text-xs font-semibold pl-1" style="color: var(--text-secondary);">
+            <span>अंक: <strong class="parrot-text">${formatNumberClean(item.obtainedMarks)}/${formatNumberClean(item.maxMarks)}</strong></span>
+            <span>गलत: <strong class="text-rose-400">${item.wrong}</strong></span>
+            <span>नेगेटिव: <strong>${formatNumberClean(item.negativeDeducted)}</strong></span>
+            <span>अनुत्तरित: <strong>${item.skipped}</strong></span>
+            <span>सटीकता: <strong class="text-sky-400">${item.accuracy}%</strong></span>
+            <span>समय: <strong class="gold-text">${item.timeTaken}</strong></span>
+          </div>
+        `;
+        container.appendChild(rowEl);
+      });
+    }
+
+    /* ============================================================
+       16. TOP-10 COPY, WHATSAPP SHARE & REVIEW SCREEN
+       ============================================================ */
+    function copyTextFallback(text) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try { document.execCommand("copy"); showToast("टॉप-10 सूची कॉपी हो गई!", "success"); }
+      catch (_) { showToast("कॉपी नहीं हो सका।", "error"); }
+      document.body.removeChild(ta);
+    }
+
+    function copyTop10RankText() {
+      if (!APP.rankRows.length) { showToast("कॉपी करने के लिए अभी कोई रैंक नहीं है।", "info"); return; }
+      const top10 = APP.rankRows.slice(0, 10);
+      const lines = [
+        `🏆 *${CONFIG.GROUP_BRAND_NAME}*`,
+        `📝 *${CONFIG.SET_TITLE}*`,
+        `📊 टॉप-${top10.length} लाइव रैंक सूची:`,
+        ""
+      ];
+      top10.forEach(r => {
+        const medal = r.rank === 1 ? "🥇" : r.rank === 2 ? "🥈" : r.rank === 3 ? "🥉" : `${r.rank}.`;
+        lines.push(`${medal} ${r.memberName} (${r.remarks}) — ${r.correct} सही | ${formatNumberClean(r.obtainedMarks)}/${formatNumberClean(r.maxMarks)} अंक | ⏱️ ${r.timeTaken}`);
+      });
+      lines.push("", `🔗 प्रैक्टिस हब: ${CONFIG.HUB_SHARE_URL}`);
+      copyTextFallback(lines.join("\n"));
+    }
+
+    function shareOnWhatsApp() {
+      const res = APP.lastResult;
+      if (!res) return;
+      const msg = [
+        `✦ *${CONFIG.GROUP_BRAND_NAME}* ✦`,
+        `📝 *${CONFIG.SET_TITLE}*`,
+        `👤 नाम: ${res.memberName} (${res.remarks})`,
+        `✅ सही: ${res.correct}/${QUESTIONS.length}`,
+        `🏆 प्राप्त अंक: ${formatNumberClean(res.obtainedMarks)} / ${formatNumberClean(res.maxMarks)}`,
+        `🎯 सटीकता: ${res.accuracy}%`,
+        `⏱️ हल समय: ${res.timeTaken}`,
+        ``,
+        `अपनी तैयारी परखें: ${CONFIG.HUB_SHARE_URL}`
+      ].join("\n");
+      window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, "_blank", "noopener,noreferrer");
+    }
+
+    function openReviewView() {
+      const container = document.getElementById("reviewListContainer");
+      container.innerHTML = "";
+
+      QUESTIONS.forEach((q, idx) => {
+        const chosen = APP.answers[idx];
+        const isCorrect = chosen === q.correctIndex;
+        const statusText = chosen === undefined ? "अनुत्तरित" : (isCorrect ? "सही उत्तर ✓" : "गलत उत्तर ✗");
+        const statusCls = chosen === undefined
+          ? "bg-slate-500/20 text-slate-300"
+          : (isCorrect ? "bg-emerald-500/20 text-emerald-400" : "bg-rose-500/20 text-rose-400");
+
+        const optAns = q.options[q.correctIndex];
+        const ansDisplay = optAns.pills ? optAns.pills.join("  ") : optAns.html;
+
+        const card = document.createElement("article");
+        card.className = "surface-card rounded-2xl p-4 sm:p-5 space-y-3 border";
+        card.innerHTML = `
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="gold-badge px-2.5 py-0.5 rounded-full text-xs font-extrabold">प्रश्न ${idx + 1} • ${q.subTopic}</span>
+            <span class="px-2.5 py-0.5 rounded-full text-xs font-extrabold ${statusCls}">${statusText}</span>
+          </div>
+          <div class="space-y-2.5">${buildQuestionBodyHtml(q, idx)}</div>
+          <div class="text-sm font-bold parrot-text">✓ सही उत्तर: (${optAns.key}) ${ansDisplay}</div>
+          <div class="txt-explain surface-elevated p-3 rounded-xl">${q.directReasonHtml}</div>
+          <div class="txt-trick p-3 rounded-xl border" style="background: var(--gold-bg); border-color: var(--gold-border);">${q.memoryTrickHtml}</div>
+          <div class="txt-explain space-y-1.5 pt-1">${q.extraPointsHtml}</div>
+          ${q.conceptualSvg ? `<div class="pt-2">${wrapLargeSvgHtml(q.conceptualSvg)}</div>` : ""}
+        `;
+        container.appendChild(card);
+      });
+
+      showView("reviewView");
+    }
+
+    function goHomeFresh() {
+      pauseTimer();
+      AudioEngine.stopRadhaIntro();
+      checkSavedDraft();
+      showView("entryView");
+    }
+
+    /* ============================================================
+       17. INITIALIZATION
+       ============================================================ */
+    function initApp() {
+      let savedTheme = "dark", savedFont = 1;
+      try {
+        savedTheme = localStorage.getItem(STORAGE_KEYS.THEME) || "dark";
+        savedFont = parseFloat(localStorage.getItem(STORAGE_KEYS.FONT)) || 1;
+      } catch (_) {}
+      applyTheme(savedTheme);
+      applyFontScale(savedFont);
+
+      document.title = `${CONFIG.SET_TITLE} | ${CONFIG.GROUP_BRAND_NAME}`;
+      document.querySelectorAll(".brandNameText").forEach(el => { el.textContent = CONFIG.GROUP_BRAND_NAME; });
+      document.getElementById("entryExamBadge").textContent = CONFIG.EXAM_TYPE;
+      document.getElementById("entrySetTitle").textContent = CONFIG.SET_TITLE;
+
+      const totalQ = QUESTIONS.length;
+      const maxMarks = totalQ * MARKS_PER_Q;
+      document.getElementById("pillTotalQ").textContent = `📝 ${totalQ} प्रश्न`;
+      document.getElementById("pillMaxMarks").textContent = `🏆 ${formatNumberClean(maxMarks)} अंक`;
+      document.getElementById("pillNegative").textContent = NEGATIVE_PER_WRONG > 0 ? `⚠️ ${NEGATIVE_PER_WRONG} नेगेटिव` : "✓ 0 नेगेटिव";
+
+      initDistrictSearch();
+      checkSavedDraft();
+      fetchAndRenderRanks(false);
+    }
+
+    window.addEventListener("DOMContentLoaded", initApp);
+  </script>
+</body>
+</html>
